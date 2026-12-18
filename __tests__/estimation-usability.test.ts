@@ -3,7 +3,7 @@
  * notation that silently produced wrong answers, unit spellings that failed,
  * mixtures, and sensitivity analysis.
  */
-import { describe, it, expect } from 'vitest'
+import { beforeEach, describe, it, expect } from 'vitest'
 import { parse, Evaluator } from '../src/parser/index.js'
 import { runCell } from '../src/core/runCell.js'
 import { formatQuantityConcise } from '../src/utils/format.js'
@@ -90,13 +90,18 @@ describe('mixtures via weighted sets', () => {
 })
 
 describe('sensitivity()', () => {
-  const ev = new Evaluator()
-  for (const line of [
-    'big = 1 to 100',
-    'small = 1 to 2',
-    'mid = big * small',
-    'out = mid / (1 to 1.1)',
-  ]) parse(line, ev)
+  // Sampled in beforeEach: the setup file seeds Math.random per test, so
+  // sampling at describe time would be unseeded and occasionally flaky.
+  let ev: Evaluator
+  beforeEach(() => {
+    ev = new Evaluator()
+    for (const line of [
+      'big = 1 to 100',
+      'small = 1 to 2',
+      'mid = big * small',
+      'out = mid / (1 to 1.1)',
+    ]) parse(line, ev)
+  })
 
   it('returns its argument and reports leaf inputs, largest first', () => {
     const r = runCell('sensitivity(out)', ev)

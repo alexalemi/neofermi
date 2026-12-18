@@ -141,6 +141,24 @@ The `to` operator creates a distribution between two values.
 
 **Note:** The parser checks if a bare identifier is a known unit. If not found and no tick, it's treated as a variable.
 
+**SI prefixes:** spelled-out prefixes attach to any unit (`kiloyears`), and
+`k`/`M`/`G`/`T` attach to any unprefixed unit (`Gyr`, `kft`, `MUSD`). Anything
+else that isn't a known name is an error, never a guess: `exam` is not exa-meters.
+
+**Temperatures:** `degC`/`degF` are readings; `K` works for both readings and intervals.
+
+```
+80 degC - 20 degC         # 60 K: the difference of two readings is an interval
+20 degC + 5 K             # 25 degC
+4184 J/kg/degC            # per degree of difference
+(10 degC + 20 degC) / 2   # 15 degC
+(80 degC - 20 degC) as degC   # error: a difference is not a reading
+20 degC - 5 K             # 15 degC: how to write "5 degrees cooler"
+```
+
+Multiplying a reading by a unit uses the absolute scale, so write a temperature
+rise as `60 K` or as a difference, not as `60 degC`.
+
 ### Conversion
 
 Both syntaxes are equivalent:

@@ -65,7 +65,7 @@ export function analyzeSensitivity(
 
     // Create a copy of inputs with this one fixed at its mean
     const fixedInputs = new Map(inputs)
-    fixedInputs.set(name, new Quantity(inputMean, inputQuantity.unit.toString() || undefined))
+    fixedInputs.set(name, new Quantity(inputMean, inputQuantity.unit.toString() || undefined, inputQuantity.isDifference))
 
     // Compute output with this input fixed
     const fixedOutput = computeOutput(fixedInputs)

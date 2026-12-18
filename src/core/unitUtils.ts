@@ -28,10 +28,13 @@ safeCreate('nmi', '1852 m')
 // Energy — thermochemical calorie; 'long' prefixes give kilocalorie, megacalorie, etc.
 safeCreate('calorie', { definition: '4.184 J', prefixes: 'long' })
 // Astronomy — distance units (IAU 2012 exact value for lightyear)
+safeCreate('AU', '149597870700 m')
 safeCreate('lightyear', { definition: '9460730472580800 m', prefixes: 'long' })
 safeCreate('parsec', { definition: '3.0856775814913673e16 m', prefixes: 'long' })
 // Nuclear/particle physics cross-section
-safeCreate('barn', '1e-28 m^2')
+safeCreate('barn', { definition: '1e-28 m^2', prefixes: 'short' })
+// Vacuum pressure; mathjs has torr but no prefixes for it
+safeCreate('mtorr', '0.001 torr')
 // Speed — nautical mile per hour
 safeCreate('knot', '1 nmi/hour')
 
@@ -49,9 +52,15 @@ safeCreate('score', '20')
 safeCreate('pair', '2')
 // `2 to 10 percent` — the word form of `%` (which is also 0.01).
 safeCreate('percent', '0.01')
+safeCreate('ppm', '1e-6')
+safeCreate('ppb', '1e-9')
 // Floating-point operations get their own dimension so compute estimates keep
 // a label (`6 * params * tokens FLOP`, `400 TFLOP/s`) and cancel to time.
 safeCreate('FLOP', { baseName: 'computation', prefixes: 'short' })
+
+// Decibels (dbcrps scores), as their own dimension so they can't be mistaken
+// for plain numbers.
+safeCreate('dB', { baseName: 'level' })
 
 // Currencies. USD is the base for the `money` dimension; all other
 // currencies are declared relative to USD. Rates are a fixed snapshot
@@ -96,6 +105,9 @@ const UNIT_ALIASES: Record<string, string> = {
   ms: 'millisecond',
   us: 'microsecond',
   ns: 'nanosecond',
+  msec: 'millisecond',
+  usec: 'microsecond',
+  nsec: 'nanosecond',
 
   // Length
   mi: 'mile',
@@ -103,20 +115,18 @@ const UNIT_ALIASES: Record<string, string> = {
   yds: 'yard',
   ft: 'foot',
   'in': 'inch',  // 'in' is a reserved word in JS but works as key
-  // Without these, "microns" greedily splits as SI prefix micro + ns and a
-  // length silently becomes 1e-6 nanoseconds.
   micron: 'um',
   microns: 'um',
 
   // Mass
-  lb: 'pound',
-  lbs: 'pound',
+  pound: 'lb',
+  lbs: 'lb',
   oz: 'ounce',
+  mcg: 'microgram',
 
   // Speed
   mph: 'mile/hour',
-  // Fuel economy — without this alias the SI-prefix fallback reads 'mpg' as
-  // milli + picogram and silently produces a mass.
+  fpm: 'foot/minute',
   mpg: 'mile/gallon',
   kph: 'km/hour',
   kmh: 'km/hour',
@@ -137,6 +147,8 @@ const UNIT_ALIASES: Record<string, string> = {
   l: 'liter',
   ml: 'milliliter',
   mL: 'milliliter',
+  cc: 'cm^3',
+  cfm: 'foot^3/minute',
   cup: 'cup',
   cups: 'cup',
   tbsp: 'tablespoon',
@@ -173,13 +185,13 @@ const UNIT_ALIASES: Record<string, string> = {
   TeV: 'teraelectronvolt',
 
   // Pressure
-  atm: 'atmosphere',
+  atmosphere: 'atm',
   psi: 'psi',
   bar: 'bar',
   mbar: 'millibar',
-  kPa: 'kilopascal',
-  MPa: 'megapascal',
-  Pa: 'pascal',
+  pascal: 'Pa',
+  kilopascal: 'kPa',
+  megapascal: 'MPa',
   torr: 'torr',
   mmHg: 'mmHg',
 
@@ -220,7 +232,7 @@ const UNIT_ALIASES: Record<string, string> = {
   kW: 'kilowatt',
   MW: 'megawatt',
   GW: 'gigawatt',
-  hp: 'horsepower',
+  horsepower: 'hp',
 
   // Angle
   deg: 'degree',
@@ -229,11 +241,9 @@ const UNIT_ALIASES: Record<string, string> = {
   arcminute: 'arcmin',
   arcsec: 'arcsec',
   arcsecond: 'arcsec',
-  sr: 'steradian',
 
   // Astronomy (common informal)
   au: 'AU',
-  AU: 'AU',
   ly: 'lightyear',
   lyr: 'lightyear',
   kly: 'kilolightyear',
@@ -292,18 +302,16 @@ const SI_PREFIXES: Record<string, { abbrev: string; power: number }> = {
 }
 
 /**
- * Abbreviation to full prefix mapping (reverse lookup)
+ * Abbreviated prefixes that may be glued onto a unit mathjs doesn't prefix
+ * itself (`Gyr`, `kft`, `MUSD`). Only the large ones: nobody writes `mday`, and
+ * every extra letter here turns more typos into plausible-looking units.
  */
-const ABBREV_TO_PREFIX: Record<string, string> = {}
-for (const [name, info] of Object.entries(SI_PREFIXES)) {
-  ABBREV_TO_PREFIX[info.abbrev] = name
-}
-// Special case: 'μ' -> micro
-ABBREV_TO_PREFIX['μ'] = 'micro'
+const LARGE_ABBREV_PREFIXES: Record<string, string> = { k: 'kilo', M: 'mega', G: 'giga', T: 'tera' }
 
-/**
- * Try to parse a unit string, returning the Unit if successful or null if not
- */
+/** Shortest base a spelled-out prefix may attach to: `exam` is not exa-meters. */
+const MIN_LONG_PREFIX_BASE = 3
+
+/** Parse a unit string, returning null instead of throwing on an unknown unit. */
 function tryParseUnit(unitStr: string): Unit | null {
   if (!unitStr || unitStr.trim() === '') return null
   try {
@@ -313,274 +321,160 @@ function tryParseUnit(unitStr: string): Unit | null {
   }
 }
 
-/**
- * Remove plural suffix from a unit name
- * Handles: meters->meter, inches->inch, feet->foot (special cases)
- */
+/** Remove a plural suffix from a unit name (feet → foot, meters → meter). */
 function removePlural(unitStr: string): string {
-  // Special irregular plurals
-  const irregulars: Record<string, string> = {
-    feet: 'foot',
-    inches: 'inch',
-  }
-
-  const lower = unitStr.toLowerCase()
-  if (irregulars[lower]) {
-    // Preserve original case if possible
-    return irregulars[lower]
-  }
-
-  // Regular plurals: remove trailing 's'
-  if (unitStr.endsWith('s') && unitStr.length > 1) {
-    return unitStr.slice(0, -1)
-  }
-
-  return unitStr
+  const irregulars: Record<string, string> = { feet: 'foot', inches: 'inch' }
+  const irregular = irregulars[unitStr.toLowerCase()]
+  if (irregular) return irregular
+  return unitStr.length > 1 && unitStr.endsWith('s') ? unitStr.slice(0, -1) : unitStr
 }
 
-/**
- * Try to extract SI prefix from a unit string
- * Returns { prefix, baseUnit } or null if no prefix found
- *
- * Handles both:
- * - Full names: "millimeter" -> { prefix: "milli", baseUnit: "meter" }
- * - Abbreviations: "km" -> { prefix: "kilo", baseUnit: "m" }
- * - Mixed: "Myear" -> { prefix: "mega", baseUnit: "year" }
- */
-function extractSIPrefix(unitStr: string): { prefix: string; baseUnit: string; power: number } | null {
-  // Try full prefix names first (case-insensitive for prefix, preserve case for base)
-  const lowerStr = unitStr.toLowerCase()
-  for (const [prefix, info] of Object.entries(SI_PREFIXES)) {
-    if (lowerStr.startsWith(prefix)) {
-      const baseUnit = unitStr.slice(prefix.length)
-      if (baseUnit.length > 0) {
-        return { prefix, baseUnit, power: info.power }
-      }
-    }
+/** Resolve a name without prefix guessing: alias, exact name, or plural. */
+function resolvePlainName(name: string): string | null {
+  for (const candidate of [name, removePlural(name)]) {
+    // hasOwn: a bare lookup would find `constructor` on Object.prototype
+    if (Object.prototype.hasOwnProperty.call(UNIT_ALIASES, candidate)) return UNIT_ALIASES[candidate]
+    if (tryParseUnit(candidate)) return candidate
   }
-
-  // Try abbreviation prefixes (case-sensitive)
-  // Sort by length descending to match 'da' before 'd'
-  const abbrevs = Object.keys(ABBREV_TO_PREFIX).sort((a, b) => b.length - a.length)
-  for (const abbrev of abbrevs) {
-    if (unitStr.startsWith(abbrev)) {
-      const baseUnit = unitStr.slice(abbrev.length)
-      if (baseUnit.length > 0) {
-        const prefix = ABBREV_TO_PREFIX[abbrev]
-        return { prefix, baseUnit, power: SI_PREFIXES[prefix].power }
-      }
-    }
-  }
-
   return null
 }
 
 /**
- * Normalize a unit string for mathjs parsing
- *
- * Tries multiple strategies:
- * 1. Original string as-is
- * 2. Remove plural suffix
- * 3. Expand SI prefix to mathjs-compatible form
- * 4. Combine: expand prefix + remove plural
- *
- * @param unitStr - The unit string to normalize
- * @returns Normalized unit string that mathjs can parse
- * @throws Error if no valid interpretation found
+ * Resolve `name` as an SI prefix on a known unit, registering the combination
+ * with mathjs. The base must be a single unit without a prefix of its own —
+ * otherwise unknown abbreviations decompose into doubly-prefixed nonsense
+ * (`mpg` → milli-picogram, `cfm` → centi-femtometer) and silently change
+ * dimension instead of being reported as unknown.
+ */
+function resolvePrefixedName(name: string): string | null {
+  const lower = name.toLowerCase()
+  const splits: Array<[prefix: string, base: string]> = []
+  for (const prefix of Object.keys(SI_PREFIXES)) {
+    const base = name.slice(prefix.length)
+    if (lower.startsWith(prefix) && base.length >= MIN_LONG_PREFIX_BASE) splits.push([prefix, base])
+  }
+  const abbreviated = LARGE_ABBREV_PREFIXES[name[0]]
+  // `in` is excluded because kin/Min/Gin/Tin are words, not inches.
+  if (abbreviated && name.length > 2 && name.slice(1) !== 'in') {
+    splits.push([abbreviated, name.slice(1)])
+  }
+
+  for (const [prefix, base] of splits) {
+    const resolved = resolvePlainName(base)
+    const parts = resolved ? unitParts(tryParseUnit(resolved)) : []
+    if (parts.length !== 1 || parts[0].power !== 1 || parts[0].prefix.name !== '') continue
+    if ((parts[0].unit.offset ?? 0) !== 0) continue // kilo-degC means nothing
+    const { abbrev, power } = SI_PREFIXES[prefix]
+    const combined = abbrev + removePlural(base)
+    if (!tryParseUnit(combined)) {
+      mathjsCreateUnit(combined, `1e${power} ${resolved}`)
+    }
+    return combined
+  }
+  return null
+}
+
+// Only successes are cached: a label registered later can make a name valid.
+const resolvedNames = new Map<string, string>()
+
+/** Resolve a single unit name to its mathjs spelling, or null if unknown. */
+export function resolveUnitName(name: string): string | null {
+  const cached = resolvedNames.get(name)
+  if (cached !== undefined) return cached
+  const resolved = resolvePlainName(name) ?? resolvePrefixedName(name)
+  if (resolved !== null) resolvedNames.set(name, resolved)
+  return resolved
+}
+
+const UNIT_TOKEN_RE = /(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?|[^\s\d()^*/.+-][^\s()^*/.+-]*/gi
+
+/**
+ * Normalize a unit string (a name or a compound like `kcal/day`)
+ * to one mathjs can parse, resolving each name in it. Unknown names are left
+ * in place so that mathjs reports them.
  */
 export function normalizeUnit(unitStr: string): string {
-  if (!unitStr || unitStr.trim() === '') {
-    return ''
-  }
+  const original = unitStr?.trim() ?? ''
+  if (original === '') return ''
+  const whole = resolveUnitName(original)
+  if (whole !== null) return whole
 
-  const original = unitStr.trim()
-
-  // Strategy 0: Check unit aliases first
-  if (UNIT_ALIASES[original]) {
-    const aliased = UNIT_ALIASES[original]
-    if (tryParseUnit(aliased)) {
-      return aliased
-    }
-  }
-
-  // Strategy 1: Try original string
-  if (tryParseUnit(original)) {
-    return original
-  }
-
-  // Strategy 2: Try removing plural
-  const singular = removePlural(original)
-  if (singular !== original && tryParseUnit(singular)) {
-    return singular
-  }
-
-  // Strategy 3: Try extracting SI prefix
-  const prefixInfo = extractSIPrefix(original)
-  if (prefixInfo) {
-    // mathjs understands some SI prefixes natively, try that first
-    const mathjsPrefixed = SI_PREFIXES[prefixInfo.prefix]?.abbrev + prefixInfo.baseUnit
-    if (tryParseUnit(mathjsPrefixed)) {
-      return mathjsPrefixed
-    }
-
-    // Base unit parses but mathjs lacks the prefixed form: register it as a
-    // derived unit so it also works as a `to()` conversion target (previously
-    // `1 Myear` constructed fine but `as Myear` threw "Unit not found").
-    if (tryParseUnit(prefixInfo.baseUnit)) {
-      return ensurePrefixedUnitRegistered(mathjsPrefixed, prefixInfo.power, prefixInfo.baseUnit)
-    }
-
-    // Try base unit with plural removed
-    const singularBase = removePlural(prefixInfo.baseUnit)
-    if (singularBase !== prefixInfo.baseUnit) {
-      const mathjsSingular = SI_PREFIXES[prefixInfo.prefix]?.abbrev + singularBase
-      if (tryParseUnit(mathjsSingular)) {
-        return mathjsSingular
-      }
-      if (tryParseUnit(singularBase)) {
-        return ensurePrefixedUnitRegistered(mathjsSingular, prefixInfo.power, singularBase)
-      }
-    }
-  }
-
-  // Strategy 4: Try plural removal on potential prefixed unit
-  const singularFull = removePlural(original)
-  if (singularFull !== original) {
-    const prefixInfoSingular = extractSIPrefix(singularFull)
-    if (prefixInfoSingular) {
-      const mathjsPrefixed = SI_PREFIXES[prefixInfoSingular.prefix]?.abbrev + prefixInfoSingular.baseUnit
-      if (tryParseUnit(mathjsPrefixed)) {
-        return mathjsPrefixed
-      }
-    }
-  }
-
-  // Nothing worked, return original and let mathjs throw the error
-  return original
+  return original.replace(UNIT_TOKEN_RE, (token) => {
+    if (/^[\d.]/.test(token)) return token
+    // Parenthesized so a compound alias keeps its meaning: `J/mph`, `mph^2`.
+    const resolved = resolveUnitName(token)
+    if (resolved === null) return token
+    return /[\s/^]/.test(resolved) ? `(${resolved})` : resolved
+  })
 }
 
 /**
- * Register `name` as a mathjs derived unit equal to 10^power × baseUnit, so an
- * SI-prefixed unit mathjs lacks natively (Myear, kday) parses everywhere —
- * construction, display, and `to()` targets. Idempotent; on failure the name
- * is returned unregistered and downstream parsing surfaces the error.
- */
-function ensurePrefixedUnitRegistered(name: string, power: number, baseUnit: string): string {
-  if (!tryParseUnit(name)) {
-    try {
-      mathjsCreateUnit(name, `${Math.pow(10, power)} ${baseUnit}`)
-    } catch {
-      // fall through — caller returns the name as-is
-    }
-  }
-  return name
-}
-
-/**
- * Normalize a unit string and return scaling factor for SI prefixes
- *
- * When mathjs doesn't natively support an SI-prefixed unit (e.g., "milliyear"),
- * this returns the base unit and a scale factor to apply to the value.
- *
- * @param unitStr - The unit string (may include SI prefixes, plurals)
- * @returns { unit: string, scale: number } - normalized unit and scale factor
- */
-export function normalizeUnitWithScale(unitStr: string): { unit: string; scale: number } {
-  if (!unitStr || unitStr.trim() === '') {
-    return { unit: '', scale: 1 }
-  }
-
-  const original = unitStr.trim()
-
-  // Check unit aliases first (with scale 1)
-  if (UNIT_ALIASES[original]) {
-    const aliased = UNIT_ALIASES[original]
-    if (tryParseUnit(aliased)) {
-      return { unit: aliased, scale: 1 }
-    }
-  }
-
-  const normalized = normalizeUnit(unitStr)
-
-  // Try the normalized unit directly
-  if (tryParseUnit(normalized)) {
-    return { unit: normalized, scale: 1 }
-  }
-
-  // Extract SI prefix and try scaling
-  const prefixInfo = extractSIPrefix(original)
-  if (prefixInfo) {
-    const baseOptions = [
-      prefixInfo.baseUnit,
-      removePlural(prefixInfo.baseUnit),
-    ]
-
-    for (const base of baseOptions) {
-      if (tryParseUnit(base)) {
-        return { unit: base, scale: Math.pow(10, prefixInfo.power) }
-      }
-    }
-  }
-
-  // Nothing worked, return original (will fail later)
-  return { unit: normalized, scale: 1 }
-}
-
-/**
- * Create a mathjs Unit from a unit string with automatic normalization
- *
- * @param unitStr - The unit string (may include SI prefixes, plurals)
- * @returns mathjs Unit object
+ * Parse a unit string with aliases, plurals and SI prefixes resolved.
+ * @throws Error if it names an unknown unit, or embeds a number: `336 hour`
+ *   is a quantity, and using it as a unit would silently drop the 336.
  */
 export function parseUnit(unitStr: string): Unit {
   const normalized = normalizeUnit(unitStr)
-  return mathjsUnit(normalized)
+  const parsed = normalized === '' ? mathjsUnit('') : parseAlgebraic(normalized)
+  const value = (parsed as unknown as { value: number | null }).value
+  if (value !== null && value !== undefined) {
+    const { scale } = unitScale(parsed)
+    if (Math.abs(value - scale) > 1e-9 * Math.abs(scale)) {
+      throw new Error(`"${unitStr}" contains a number, so it is a quantity rather than a unit`)
+    }
+    // `1/s`: drop the literal 1, which mathjs would print in every display.
+    ;(parsed as unknown as { value: null }).value = null
+  }
+  return parsed
+}
+
+/** mathjs can't raise a parenthesized group to a power, so do that part here. */
+function parseAlgebraic(str: string): Unit {
+  const group = /\(([^()]*)\)\^(-?\d+(?:\.\d+)?)/
+  let expanded = str
+  for (let m = group.exec(expanded); m; m = group.exec(expanded)) {
+    const powered = (mathjsUnit(m[1]) as unknown as { pow(n: number): Unit }).pow(Number(m[2]))
+    expanded = expanded.replace(m[0], () => `(${powered.toString()})`)
+  }
+  return mathjsUnit(expanded)
+}
+
+interface UnitPart {
+  unit: { name: string; value: unknown; offset?: number; dimensions: number[] }
+  prefix: { name: string; value: number }
+  power: number
+}
+
+/** The factors of a mathjs unit (`km/hr` → km^1, hr^-1). */
+export function unitParts(u: Unit | null): UnitPart[] {
+  return ((u as unknown as { units?: UnitPart[] } | null)?.units ?? []) as UnitPart[]
 }
 
 /**
- * Create a mathjs Unit with a value, with automatic normalization
- *
- * Handles SI prefixes by scaling the value when mathjs doesn't natively
- * support the prefixed unit (e.g., "milliyear" -> 0.001 year)
- *
- * @param value - The numeric value
- * @param unitStr - The unit string (may include SI prefixes, plurals)
- * @returns mathjs Unit object with value
+ * Whether `u` measures from an offset zero (degC, degF). Only a bare
+ * temperature does: in a compound such as `J/degC` the degree is an interval.
  */
-export function createUnit(value: number, unitStr: string): Unit {
-  if (!unitStr || unitStr.trim() === '') {
-    return mathjsUnit(value, '')
+export function isAffineUnit(u: Unit): boolean {
+  const parts = unitParts(u)
+  return parts.length === 1 && parts[0].power === 1 && Number(parts[0].unit.offset ?? 0) !== 0
+}
+
+/** A unit definition's size. mathjs uses Fractions for some, and `i` for VAR. */
+function magnitude(value: unknown): number {
+  const complex = value as { re?: number; im?: number }
+  return typeof complex?.im === 'number' ? Math.hypot(complex.re ?? 0, complex.im) : Number(value)
+}
+
+/**
+ * How `u` maps to SI: `si = value * scale + offset`. This is the single source
+ * of truth for unit magnitudes — everything that mixes units goes through it.
+ */
+export function unitScale(u: Unit): { scale: number; offset: number } {
+  let scale = 1
+  for (const part of unitParts(u)) {
+    scale *= Math.pow(magnitude(part.unit.value) * part.prefix.value, part.power)
   }
-
-  const normalized = normalizeUnit(unitStr)
-
-  // Try the normalized unit directly
-  try {
-    return mathjsUnit(value, normalized)
-  } catch {
-    // Normalized unit failed, try SI prefix extraction with scaling
-  }
-
-  // Extract SI prefix and try scaling the value
-  const prefixInfo = extractSIPrefix(unitStr)
-  if (prefixInfo) {
-    // Try the base unit (with plural removal)
-    const baseOptions = [
-      prefixInfo.baseUnit,
-      removePlural(prefixInfo.baseUnit),
-    ]
-
-    for (const base of baseOptions) {
-      if (tryParseUnit(base)) {
-        // Base unit works! Scale the value by the prefix power
-        const scaledValue = value * Math.pow(10, prefixInfo.power)
-        return mathjsUnit(scaledValue, base)
-      }
-    }
-  }
-
-  // Nothing worked, try original and let mathjs throw the error
-  return mathjsUnit(value, normalized)
+  return { scale, offset: isAffineUnit(u) ? mathjsUnit(0, u.toString()).toNumber('K') : 0 }
 }
 
 /**
@@ -602,7 +496,7 @@ export function ensureLabelUnitRegistered(labelName: string): void {
 
   // A label colliding with an existing unit (`day, `kg) would crash inside
   // mathjs with a raw "unit already exists" error — reject it legibly.
-  if (tryParseUnit(labelName)) {
+  if (resolveUnitName(labelName) !== null) {
     throw new Error(
       `Cannot use \`${labelName} as a custom unit: "${labelName}" is already a unit`,
     )
@@ -612,9 +506,14 @@ export function ensureLabelUnitRegistered(labelName: string): void {
   registeredLabelUnits.add(labelName)
 }
 
-/** Whether `name` is a dynamically registered label unit (`beat-style custom). */
-export function isLabelUnit(name: string): boolean {
-  return registeredLabelUnits.has(name)
+/** Whether a mathjs unit reduces to SI; `beat, USD and FLOP have their own dimensions. */
+export function hasSIForm(name: string): boolean {
+  try {
+    mathjsUnit(1, name).toSI()
+    return true
+  } catch {
+    return false
+  }
 }
 
 /**

@@ -4,18 +4,20 @@
  * Takes an AST and evaluates it to Quantity objects
  */
 
+import type { Unit } from 'mathjs'
 import type { ASTNode, UnitNode, SourceLocation } from './ast.js'
-import { Quantity } from '../core/Quantity.js'
+import { Quantity, mapAligned, alignQuantities, combineDifference } from '../core/Quantity.js'
 import * as distributions from '../distributions/index.js'
 import * as mathFunctions from '../functions/index.js'
 import * as physicalConstants from '../constants/index.js'
 import {
-  createUnit,
+  parseUnit,
+  isAffineUnit,
+  resolveUnitName,
   getKnownUnitNames,
   ensureLabelUnitRegistered,
   ensureAdhocUnit,
   displayUnit,
-  normalizeUnit,
 } from '../core/unitUtils.js'
 import { SCALE_WORDS } from '../core/scaleWords.js'
 import { rankSensitivity, formatRankSensitivity } from '../analysis/sensitivity.js'
@@ -48,6 +50,19 @@ const MATH_FUNCTION_NAMES = new Set(Object.keys(mathFunctions))
  */
 function approxEqual(a: number, b: number): boolean {
   return a === b || Math.abs(a - b) <= 1e-9 * Math.max(Math.abs(a), Math.abs(b))
+}
+
+/** Relabel a freshly built distribution as a temperature difference. */
+function markDifference(q: Quantity, isDifference: boolean): Quantity {
+  return isDifference ? new Quantity(q.value, q.unitString, true) : q
+}
+
+/**
+ * A bare unit used as a divisor. `J/kg/degC` means per degree of difference,
+ * whereas dividing by the reading `1 degC` would divide by 274.15 K.
+ */
+function perUnit(unit: Quantity): Quantity {
+  return isAffineUnit(unit.unit) ? unit.toInterval('K') : unit
 }
 
 // The physical-constants module exports only `Quantity` values (plus aliases),
@@ -291,7 +306,7 @@ export class Evaluator {
       case '*':
         return left.multiply(right)
       case '/':
-        return left.divide(right)
+        return left.divide(this.isBareUnit(node.right) ? perUnit(right) : right)
       case '^':
         // Exponent must be a dimensionless scalar number
         if (right.isDistribution()) {
@@ -327,45 +342,26 @@ export class Evaluator {
     }
   }
 
+  /** Whether `node` is a unit name standing alone, as in `J/kg/degC`. */
+  private isBareUnit(node: ASTNode): boolean {
+    if (node.type !== 'Identifier') return false
+    const localScope = this.localScopes[this.localScopes.length - 1]
+    return !localScope?.has(node.name) && !this.variables.has(node.name)
+  }
+
   private compareQuantities(
     left: Quantity,
     right: Quantity,
     compareFn: (a: number, b: number) => boolean
   ): Quantity {
-    // Align the right operand to the left's unit so `5 m > 50 cm` compares
-    // 5 vs 0.5, not 5 vs 50. (toParticles() returns raw stored values.)
-    if (!left.unit.equalBase(right.unit)) {
-      throw new EvaluationError(
-        `Cannot compare quantities with incompatible units: ${displayUnit(left.unit)} and ${displayUnit(right.unit)}`
-      )
+    try {
+      return mapAligned([left, right], (a, b) => (compareFn(a, b) ? 1 : 0), {
+        resultUnit: '',
+        describe: (a, b) => `Cannot compare quantities with incompatible units: ${a} and ${b}`,
+      })
+    } catch (err) {
+      throw new EvaluationError((err as Error).message)
     }
-    const leftUnitStr = left.unit.toString()
-    const rightUnitStr = right.unit.toString()
-    if (leftUnitStr !== '') {
-      if (rightUnitStr !== leftUnitStr) right = right.to(leftUnitStr)
-    } else if (rightUnitStr !== '') {
-      // Left is bare dimensionless but right carries a value-bearing unit
-      // (dozen, feet/mm): collapse it so `10 > 1 dozen` compares 10 vs 12.
-      right = right.toSI()
-    }
-
-    const leftParticles = left.toParticles()
-    const rightParticles = right.toParticles()
-    const maxLength = Math.max(leftParticles.length, rightParticles.length)
-
-    // For scalars, return 1 or 0
-    if (maxLength === 1) {
-      return new Quantity(compareFn(leftParticles[0], rightParticles[0]) ? 1 : 0)
-    }
-
-    // For distributions, return array of 1s and 0s
-    const result: number[] = new Array(maxLength)
-    for (let i = 0; i < maxLength; i++) {
-      const a = leftParticles[i % leftParticles.length]
-      const b = rightParticles[i % rightParticles.length]
-      result[i] = compareFn(a, b) ? 1 : 0
-    }
-    return new Quantity(result)
   }
 
   private evaluateUnaryOp(node: ASTNode & { type: 'UnaryOp' }): Quantity {
@@ -454,58 +450,33 @@ export class Evaluator {
     }
 
     // For distributions, evaluate both branches and select element-wise
-    let thenResult = this.evaluate(node.thenBranch)
-    let elseResult = this.evaluate(node.elseBranch)
+    const thenResult = this.evaluate(node.thenBranch)
+    const elseResult = this.evaluate(node.elseBranch)
     if (!thenResult || !elseResult) {
       throw new EvaluationError(
         'Internal error: an if branch produced no value — please report this'
       )
     }
 
-    // Align the else branch to the then branch's unit when both carry one, so
-    // `if c then 1 m else 50 cm` yields metres throughout instead of mixing
-    // raw 1 with raw 50. Incompatible dimensions are an error.
-    let thenUnitStr = thenResult.unit.toString()
-    let elseUnitStr = elseResult.unit.toString()
-    if (thenUnitStr !== '' && elseUnitStr !== '') {
-      if (!thenResult.unit.equalBase(elseResult.unit)) {
-        throw new EvaluationError(
-          `Cannot combine if-branches with incompatible units: ${displayUnit(thenResult.unit)} and ${displayUnit(elseResult.unit)}`
-        )
-      }
-      if (elseUnitStr !== thenUnitStr) elseResult = elseResult.to(thenUnitStr)
-    } else if (thenUnitStr !== elseUnitStr) {
-      // Exactly one branch carries a unit. A truly dimensioned unit can't mix
-      // with a bare number (the old code silently relabelled the bare branch);
-      // a value-bearing dimensionless unit (dozen) collapses via toSI().
-      if (!thenResult.unit.equalBase(elseResult.unit)) {
-        throw new EvaluationError(
-          `Cannot combine if-branches with incompatible units: ${thenResult.unit || '(dimensionless)'} and ${elseResult.unit || '(dimensionless)'}`
-        )
-      }
-      thenResult = thenResult.toSI()
-      elseResult = elseResult.toSI()
-      thenUnitStr = thenResult.unit.toString()
-      elseUnitStr = elseResult.unit.toString()
+    let branches: ReturnType<typeof alignQuantities>
+    try {
+      branches = alignQuantities(
+        [thenResult, elseResult],
+        (a, b) => `Cannot combine if-branches with incompatible units: ${a} and ${b}`,
+      )
+    } catch (err) {
+      throw new EvaluationError((err as Error).message)
     }
-
+    const [thenParticles, elseParticles] = branches.columns
     const condParticles = condition.toParticles()
-    const thenParticles = thenResult.toParticles()
-    const elseParticles = elseResult.toParticles()
-    const maxLength = Math.max(condParticles.length, thenParticles.length, elseParticles.length)
-
-    const result: number[] = new Array(maxLength)
-    for (let i = 0; i < maxLength; i++) {
-      const c = condParticles[i % condParticles.length]
-      const t = thenParticles[i % thenParticles.length]
-      const e = elseParticles[i % elseParticles.length]
+    const n = Math.max(condParticles.length, thenParticles.length, elseParticles.length)
+    const result: number[] = new Array(n)
+    for (let i = 0; i < n; i++) {
       // Truthy if non-zero
-      result[i] = c !== 0 ? t : e
+      const branch = condParticles[i % condParticles.length] !== 0 ? thenParticles : elseParticles
+      result[i] = branch[i % branch.length]
     }
-
-    // Result is in the then branch's unit (or the else branch's if then is dimensionless)
-    const unitStr = thenUnitStr || elseUnitStr
-    return new Quantity(result, unitStr || undefined)
+    return new Quantity(result, branches.unitStr, branches.isDifference)
   }
 
   private evaluateRange(node: ASTNode & { type: 'Range' }): Quantity {
@@ -570,7 +541,10 @@ export class Evaluator {
       const rightConverted = rightHasUnit
         ? right.to(trailingUnit)
         : new Quantity(rightVal, trailingUnit)
-      return distributions.to(scalarOf(leftConverted), scalarOf(rightConverted), trailingUnit)
+      return markDifference(
+        distributions.to(scalarOf(leftConverted), scalarOf(rightConverted), trailingUnit),
+        combineDifference([left, right]),
+      )
     }
 
     // Rule 3: Both operands have units - prefer right side's unit
@@ -584,7 +558,10 @@ export class Evaluator {
       }
       // Convert left to right's unit
       const leftConverted = left.to(right.unit.toString())
-      return distributions.to(scalarOf(leftConverted), rightVal, right.unit.toString())
+      return markDifference(
+        distributions.to(scalarOf(leftConverted), rightVal, right.unit.toString()),
+        combineDifference([left, right]),
+      )
     }
 
     // Rule 4: Only left has unit - error
@@ -629,7 +606,7 @@ export class Evaluator {
     prefer: 'a' | 'b',
     location?: SourceLocation,
     deltaB = false,
-  ): { a: number; b: number; unitStr: string | undefined } {
+  ): { a: number; b: number; unitStr: string | undefined; isDifference: boolean } {
     let a = this.evaluate(aNode)
     let b = this.evaluate(bNode)
     if (!a || !b) {
@@ -664,12 +641,15 @@ export class Evaluator {
     prefer: 'a' | 'b',
     location?: SourceLocation,
     deltaB = false,
-  ): { a: number; b: number; unitStr: string | undefined } {
+  ): { a: number; b: number; unitStr: string | undefined; isDifference: boolean } {
     const aUnit = a.unit.toString()
     const bUnit = b.unit.toString()
     if (aUnit !== '' && bUnit !== '' && !a.unit.equalBase(b.unit)) {
       throw new EvaluationError(`Incompatible units in ${label}: ${a.unit} and ${b.unit}`, location)
     }
+
+    // A sigma is always an interval, so only the mean decides.
+    const isDifference = deltaB ? a.isDifference : combineDifference([a, b])
 
     const [firstUnit, secondUnit] = prefer === 'a' ? [aUnit, bUnit] : [bUnit, aUnit]
     let unitStr: string | undefined
@@ -680,32 +660,19 @@ export class Evaluator {
     if (unitStr) {
       if (aUnit !== '' && aUnit !== unitStr) a = a.to(unitStr)
       if (bUnit !== '' && bUnit !== unitStr) {
-        b = deltaB ? this.convertDelta(b, unitStr) : b.to(unitStr)
+        b = deltaB ? b.toInterval(unitStr) : b.to(unitStr)
       }
     }
 
     const scalar = (q: Quantity) => (q.isScalar() ? (q.value as number) : q.mean())
-    return { a: scalar(a), b: scalar(b), unitStr }
-  }
-
-  /**
-   * Convert `q` as a *difference* rather than an absolute value: affine
-   * offsets cancel in differences, so a sigma of 5 degC is a spread of
-   * 9 degF, not 41 degF. For purely linear units this equals `q.to()`.
-   */
-  private convertDelta(q: Quantity, targetUnit: string): Quantity {
-    const converted = q.to(targetUnit)
-    const offset = new Quantity(0, q.unit.toString()).to(targetUnit).value as number
-    if (offset === 0) return converted
-    const shifted = converted.toParticles().map((v) => v - offset)
-    return new Quantity(shifted.length === 1 ? shifted[0] : shifted, targetUnit)
+    return { a: scalar(a), b: scalar(b), unitStr, isDifference }
   }
 
   private evaluateUniform(node: ASTNode & { type: 'Uniform' }): Quantity {
-    const { a, b, unitStr } = this.resolveBinaryDistArgs(
+    const { a, b, unitStr, isDifference } = this.resolveBinaryDistArgs(
       node.left, node.right, node.unit, 'uniform()', 'b', (node as any).location,
     )
-    return distributions.uniform(a, b, unitStr)
+    return markDifference(distributions.uniform(a, b, unitStr), isDifference)
   }
 
   private evaluateNormal(node: ASTNode & { type: 'Normal' }): Quantity {
@@ -721,13 +688,16 @@ export class Evaluator {
       }
       const m = mean.value as number
       const sigma = (Math.abs(m) * node.sigma.value) / 100
-      return distributions.normal(m - sigma, m + sigma, mean.unit.toString() || undefined)
+      return markDifference(
+        distributions.normal(m - sigma, m + sigma, mean.unit.toString() || undefined),
+        mean.isDifference,
+      )
     }
-    const { a: mean, b: sigma, unitStr } = this.resolveBinaryDistArgs(
+    const { a: mean, b: sigma, unitStr, isDifference } = this.resolveBinaryDistArgs(
       node.mean, node.sigma, node.unit, 'normal()', 'a', (node as any).location, true,
     )
     // `mean ± sigma` is the 68% CI: 16th percentile = mean - sigma, 84th = mean + sigma.
-    return distributions.normal(mean - sigma, mean + sigma, unitStr)
+    return markDifference(distributions.normal(mean - sigma, mean + sigma, unitStr), isDifference)
   }
 
   private evaluateBetaOf(node: ASTNode & { type: 'BetaOf' }): Quantity {
@@ -812,6 +782,7 @@ export class Evaluator {
     const isBareZero = (q: Quantity) => !q.isDistribution() && q.value === 0 && q.unit.toString() === ''
     const reference = values.find((q) => !isBareZero(q)) ?? values[0]
     const unitStr = reference.unit.toString()
+    const entries = values
     values = values.map((q) => {
       if (isBareZero(q)) return new Quantity(0, unitStr || undefined)
       if (!q.unit.equalBase(reference.unit)) {
@@ -825,10 +796,11 @@ export class Evaluator {
 
     const components = values.map((q) => (q.isDistribution() ? (q.value as number[]) : (q.value as number)))
     try {
-      if (components.every((c) => typeof c === 'number')) {
-        return distributions.weighted(components as number[], weights, unitStr || undefined)
-      }
-      return distributions.mixture(components, weights, unitStr || undefined)
+      const isDifference = combineDifference(entries)
+      const result = components.every((c) => typeof c === 'number')
+        ? distributions.weighted(components as number[], weights, unitStr || undefined)
+        : distributions.mixture(components, weights, unitStr || undefined)
+      return markDifference(result, isDifference)
     } catch (err) {
       throw new EvaluationError((err as Error).message, location)
     }
@@ -884,12 +856,7 @@ export class Evaluator {
   }
 
   private isKnownUnit(name: string): boolean {
-    try {
-      createUnit(1, name)
-      return true
-    } catch {
-      return false
-    }
+    return resolveUnitName(name) !== null
   }
 
   /**
@@ -930,7 +897,7 @@ export class Evaluator {
       const particles = value.toParticles()
       const scaled = particles.length === 1 ? particles[0] / factor : particles.map((x) => x / factor)
       const valueUnit = value.unit.toString()
-      return new Quantity(scaled, valueUnit ? `${name} ${valueUnit}` : name)
+      return new Quantity(scaled, valueUnit ? `${name} ${valueUnit}` : name, value.isDifference)
     }
 
     if (!value.unit.equalBase(target.unit)) {
@@ -1043,11 +1010,11 @@ export class Evaluator {
       // The two-argument same-dimension families get unit-aligned, so
       // `uniform(1 m, 200 cm)` means [100 cm, 200 cm], not [1, 200] unitless.
       if (spec?.pair) {
-        const { a, b, unitStr } = this.alignDistPair(
+        const { a, b, unitStr, isDifference } = this.alignDistPair(
           args[0], args[1], undefined, `${node.name}()`, spec.pair, (node as any).location,
           spec.deltaB ?? false,
         )
-        return func(a, b, unitStr) as Quantity
+        return markDifference(func(a, b, unitStr) as Quantity, isDifference)
       }
 
       // The remaining constructors take dimensionless parameters — stripping
@@ -1203,17 +1170,10 @@ export class Evaluator {
       return unitNode.name
     }
 
-    // Reciprocal unit (e.g., /mile or per mile). Power notation, not `1/x`:
-    // mathjs parses `1/x` as a value-bearing unit and its toString() leaks
-    // the literal 1 into every display ("5 1 day^-1").
+    // Reciprocal unit (e.g., /mile or per mile). Inverted as a unit rather than
+    // by editing the string, so `per mph` is hour/mile and not mile/hour^-1.
     if (unitNode.type === 'reciprocal' && unitNode.denominator) {
-      const denom = this.evaluateUnit(unitNode.denominator)
-      const caret = denom.indexOf('^')
-      if (caret >= 0) {
-        const power = parseFloat(denom.slice(caret + 1))
-        return `${denom.slice(0, caret)}^${-power}`
-      }
-      return `${denom}^-1`
+      return this.unitPower(this.evaluateUnit(unitNode.denominator), -1)
     }
 
     // Product unit (e.g., GW hour), only produced in conversion targets
@@ -1221,47 +1181,38 @@ export class Evaluator {
       return unitNode.factors.map((f) => this.evaluateUnit(f)).join(' ')
     }
 
-    // Compound unit (e.g., kg/m^3). A product denominator divides by each
-    // factor: mathjs reads `J/kg m` as (J/kg)·m.
+    // Compound unit (e.g., kg/m^3)
     if (unitNode.numerator && unitNode.denominator) {
-      const num = this.evaluateUnit(unitNode.numerator)
-      const denoms =
-        unitNode.denominator.type === 'product' && unitNode.denominator.factors
-          ? unitNode.denominator.factors.map((f) => this.evaluateUnit(f))
-          : [this.evaluateUnit(unitNode.denominator)]
-      return `${num}/${denoms.join('/')}`
+      const num = parseUnit(this.evaluateUnit(unitNode.numerator))
+      const denom = parseUnit(this.evaluateUnit(unitNode.denominator))
+      return (num.divide(denom) as Unit).toString()
     }
 
     // Powered unit (e.g., m^2). Power 0 is legal, so don't test it for truth.
     if (unitNode.unit && unitNode.power !== undefined) {
-      const base = this.evaluateUnit(unitNode.unit)
-      return `${base}^${unitNode.power}`
+      return this.unitPower(this.evaluateUnit(unitNode.unit), unitNode.power)
     }
 
     // Simple unit
     if (unitNode.name) {
-      // Verify it's a known unit (unless custom)
-      if (!unitNode.custom) {
-        try {
-          createUnit(1, unitNode.name)
-        } catch {
-          // Suggest similar unit names
-          const suggestions = findSimilar(unitNode.name, getKnownUnitNames())
-          const suggestionText = formatSuggestion(suggestions)
-          throw new EvaluationError(
-            `Unknown unit: ${unitNode.name}${suggestionText || `. Use \`${unitNode.name} for custom units.`}`
-          )
-        }
-        // Resolve aliases per atom (`kcal` → `kilocalorie`): compound strings
-        // like `kcal/day` reach mathjs whole, and it knows no aliases.
-        return normalizeUnit(unitNode.name)
+      const resolved = resolveUnitName(unitNode.name)
+      if (resolved === null) {
+        const suggestions = findSimilar(unitNode.name, getKnownUnitNames())
+        throw new EvaluationError(
+          `Unknown unit: ${unitNode.name}${formatSuggestion(suggestions) || `. Use \`${unitNode.name} for custom units.`}`
+        )
       }
-      return unitNode.name
+      return resolved
     }
 
     throw new EvaluationError(
       'Internal error: malformed unit expression — please report this'
     )
+  }
+
+  private unitPower(unitStr: string, power: number): string {
+    // @ts-ignore - mathjs types are incorrect, pow() accepts number
+    return parseUnit(unitStr).pow(power).toString()
   }
 
   // Public API for REPL

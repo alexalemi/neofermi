@@ -4,211 +4,173 @@
  * A Quantity can be:
  * - A scalar with units (e.g., 3 meters)
  * - A distribution represented by particles (e.g., lognormal(10, 100, 'meters'))
+ *
+ * `value` and `toParticles()` are in the quantity's own display unit, so two
+ * quantities' raw values are never directly comparable (5 m vs 50 cm). Any
+ * operation over several quantities must go through `alignQuantities()` or
+ * `mapAligned()`, which put them on a common unit first.
  */
 
 import { unit, Unit } from 'mathjs'
 import { getDimensionName, formatUnitWithDimension } from './dimensions.js'
-import { normalizeUnit, normalizeUnitWithScale, isLabelUnit, displayUnit } from './unitUtils.js'
+import { parseUnit, unitParts, unitScale, isAffineUnit, hasSIForm, displayUnit } from './unitUtils.js'
 
 export type Value = number | number[]
 
 /**
- * Result of simplifying a unit, including any scale factor from prefix cancellation.
+ * Simplify a unit by cancelling and merging factors with the same base
+ * (`m * m^-1` → dimensionless, `km * m` → `km^2`). Only picks how the result
+ * is *displayed*; the numeric factor comes from comparing `unitScale`s.
  */
-interface SimplifiedUnit {
-  unitStr: string
-  scaleFactor: number  // Multiply values by this when prefixes cancel
+function simplifyUnit(u: Unit): string {
+  const parts = unitParts(u)
+
+  // Dimensionless overall, even under different names (`feet / mm`).
+  const totalDims: number[] = []
+  for (const part of parts) {
+    part.unit.dimensions.forEach((d, i) => {
+      totalDims[i] = (totalDims[i] ?? 0) + d * part.power
+    })
+  }
+  if (totalDims.every((d) => Math.abs(d) < 1e-12)) return ''
+
+  // Merge factors by base unit, ignoring prefixes. Synonyms (minute/minutes,
+  // hour/hr) share a dimension and a magnitude, so they merge too; the first
+  // spelling encountered is the one displayed.
+  const merged = new Map<string, { name: string; power: number }>()
+  for (const part of parts) {
+    const key = `${part.unit.dimensions.join(',')}|${Number(part.unit.value)}`
+    const existing = merged.get(key)
+    if (existing) existing.power += part.power
+    else merged.set(key, { name: part.prefix.name + part.unit.name, power: part.power })
+  }
+
+  const factor = (name: string, power: number) => (power === 1 ? name : `${name}^${power}`)
+  const factors = [...merged.values()].filter((f) => Math.abs(f.power) > 1e-12)
+  const numerator = factors.filter((f) => f.power > 0).map((f) => factor(f.name, f.power))
+  const inverse = factors.filter((f) => f.power < 0)
+  if (inverse.length === 0) return numerator.join(' ')
+  // Pure reciprocal: `day^-1`, not `1 / day` (the 1 would read as a value).
+  if (numerator.length === 0) return inverse.map((f) => factor(f.name, f.power)).join(' ')
+  const denominator = inverse.map((f) => factor(f.name, -f.power))
+  // Parenthesized because mathjs parses `a / b c` as `(a / b) c`.
+  return `${numerator.join(' ')} / ${denominator.length > 1 ? `(${denominator.join(' ')})` : denominator[0]}`
+}
+
+/** x / y, snapped to exactly 1 when it differs only by float rounding. */
+function scaleRatio(x: number, y: number): number {
+  const ratio = x / y
+  return Math.abs(ratio - 1) < 1e-12 ? 1 : ratio
+}
+
+/** Wrap particles as a Quantity, collapsing a single particle to a scalar. */
+function fromParticles(values: number[], unitStr?: string, isDifference = false): Quantity {
+  return new Quantity(values.length === 1 ? values[0] : values, unitStr, isDifference)
+}
+
+/** Combine particle arrays index by index; length-1 arrays broadcast. */
+function zipParticles(columns: number[][], fn: (...xs: number[]) => number): number[] {
+  const n = Math.max(...columns.map((c) => c.length))
+  const result = new Array<number>(n)
+  if (columns.length === 2) {
+    const [a, b] = columns
+    for (let i = 0; i < n; i++) result[i] = fn(a[i % a.length], b[i % b.length])
+    return result
+  }
+  for (let i = 0; i < n; i++) result[i] = fn(...columns.map((c) => c[i % c.length]))
+  return result
+}
+
+/** True if the unit has temperature to the first power (K, K/km). */
+function isPerTemperature(u: Unit): boolean {
+  const axis = parseUnit('K').dimensions.findIndex((d) => d !== 0)
+  return u.dimensions[axis] === 1
 }
 
 /**
- * Simplify a mathjs Unit to a canonical string representation.
- * Combines units with matching bases (e.g., m * m^-1 -> dimensionless)
- * and formats as "num / denom" when there are negative powers.
- *
- * Returns a scale factor to adjust numeric values when prefixes with
- * different magnitudes cancel (e.g., km/m -> scale by 1000).
+ * Whether a value drawn from `quantities` (an if-branch, a max, a range) is a
+ * temperature difference. A difference has no place on a reading's scale, so
+ * mixing the two is an error.
  */
-function simplifyUnit(unitObj: Unit): SimplifiedUnit {
-  // Handle case where mathjs returns a number (fully cancelled)
-  if (typeof unitObj === 'number') {
-    return { unitStr: '', scaleFactor: 1 }
+export function combineDifference(quantities: Quantity[]): boolean {
+  if (!quantities.some((q) => q.isDifference)) return false
+  const reading = quantities.find((q) => isAffineUnit(q.unit))
+  if (reading) {
+    throw new Error(
+      `Cannot combine a temperature difference with a reading in ${displayUnit(reading.unit)}: ` +
+        'write both as readings, or both as differences in K',
+    )
   }
+  return true
+}
 
-  // Access the internal units array
-  // Each element has: { unit: { name, value, dimensions }, prefix: { name, value }, power }
-  // `unit.value` is the SI conversion factor (feet=0.3048, m=1, calorie=4.184…)
-  // `unit.dimensions` is the 9-element base dimension vector.
-  const units = (unitObj as any).units as Array<{
-    unit: { name: string; value: number; dimensions: number[] }
-    prefix: { name: string; value: number }
-    power: number
-  }>
-
-  if (!units || units.length === 0) {
-    return { unitStr: '', scaleFactor: 1 }
-  }
-
-  // If the aggregate dimension vector is zero, the unit is dimensionless even
-  // if the entries have different base names (e.g. `feet^3 / mm^3`). Absorb
-  // every entry's conversion factor into scaleFactor. Without this, simplifyUnit's
-  // name-grouped path leaves the ratio in the unit string and silently drops
-  // the numeric factor (the cross-unit cancellation bug).
-  const dimCount = units[0].unit.dimensions.length
-  const totalDims = new Array<number>(dimCount).fill(0)
-  for (const u of units) {
-    for (let i = 0; i < dimCount; i++) {
-      totalDims[i] += u.unit.dimensions[i] * u.power
+/**
+ * Express quantities of one dimension in a common unit, ready for raw numeric
+ * work. The unit is the first quantity's, unless only a later one carries a
+ * unit name (`10` vs `1 dozen`), where everything reduces to plain numbers.
+ *
+ * @param describe - builds the error for incompatible dimensions
+ */
+export function alignQuantities(
+  quantities: Quantity[],
+  describe: (a: string, b: string) => string = (a, b) => `Incompatible units: ${a} and ${b}`,
+): { columns: number[][]; unitStr: string; isDifference: boolean } {
+  const [first, ...rest] = quantities
+  for (const q of rest) {
+    if (!first.unit.equalBase(q.unit)) {
+      const name = (x: Quantity) => displayUnit(x.unit) || '(dimensionless)'
+      throw new Error(describe(name(first), name(q)))
     }
   }
-  if (totalDims.every((d) => d === 0)) {
-    let scaleFactor = 1
-    for (const u of units) {
-      scaleFactor *= Math.pow(u.prefix.value * u.unit.value, u.power)
-    }
-    return { unitStr: '', scaleFactor }
-  }
+  const isDifference = combineDifference(quantities)
+  const unitStr = quantities.some((q) => q.unitString === '') ? '' : first.unitString
+  return { columns: quantities.map((q) => q.to(unitStr).toParticles()), unitStr, isDifference }
+}
 
-  // Alias entries — same dimension vector AND same SI factor, e.g. minute vs
-  // minutes, hour vs hr — group under one canonical name so they can cancel.
-  // Without this, `x hours / hr` keeps both names and nothing simplifies.
-  const aliasCanon = new Map<string, string>()
-  const canonicalName = (u: (typeof units)[number]): string => {
-    const key = `${u.unit.dimensions.join(',')}|${u.unit.value}`
-    const canon = aliasCanon.get(key)
-    if (canon !== undefined) return canon
-    aliasCanon.set(key, u.unit.name)
-    return u.unit.name
-  }
-
-  // Group units by BASE name (ignoring prefix) and sum their powers
-  // Track all prefix contributions for scale factor calculation
-  const powers = new Map<string, {
-    power: number
-    prefixName: string  // Use the first prefix encountered for output
-    prefixValue: number // First prefix value
-    contributions: Array<{ prefixValue: number; power: number }>
-  }>()
-
-  for (const u of units) {
-    const baseName = canonicalName(u)  // e.g., 'm' for both 'mm' and 'm'
-
-    const existing = powers.get(baseName)
-    if (existing) {
-      existing.power += u.power
-      existing.contributions.push({ prefixValue: u.prefix.value, power: u.power })
-    } else {
-      powers.set(baseName, {
-        power: u.power,
-        prefixName: u.prefix.name,
-        prefixValue: u.prefix.value,
-        contributions: [{ prefixValue: u.prefix.value, power: u.power }]
-      })
-    }
-  }
-
-  // Calculate scale factor from prefix differences
-  // When units cancel but have different prefixes, we need to adjust the value
-  let scaleFactor = 1
-  for (const [, { power, prefixValue, contributions }] of powers) {
-    if (power === 0 && contributions.length > 1) {
-      // Units cancelled - compute the net prefix effect
-      // e.g., km/m: (1000)^1 * (1)^-1 = 1000
-      for (const c of contributions) {
-        scaleFactor *= Math.pow(c.prefixValue, c.power)
-      }
-    } else if (power !== 0) {
-      // Units didn't fully cancel - use the first prefix for output
-      // but adjust for any prefix differences that were combined
-      // The output will use prefixValue^power, so we need to account
-      // for contributions that differ from this
-      const outputPrefixContrib = Math.pow(prefixValue, power)
-      let actualContrib = 1
-      for (const c of contributions) {
-        actualContrib *= Math.pow(c.prefixValue, c.power)
-      }
-      scaleFactor *= actualContrib / outputPrefixContrib
-    }
-  }
-
-  // Separate into numerator (positive powers) and denominator (negative powers)
-  const numerator: string[] = []
-  const denominator: string[] = []
-
-  for (const [baseName, { power, prefixName }] of powers) {
-    if (power === 0) continue
-
-    const fullName = prefixName + baseName
-
-    if (power > 0) {
-      if (power === 1) {
-        numerator.push(fullName)
-      } else {
-        numerator.push(`${fullName}^${power}`)
-      }
-    } else {
-      const absPower = Math.abs(power)
-      if (absPower === 1) {
-        denominator.push(fullName)
-      } else {
-        denominator.push(`${fullName}^${absPower}`)
-      }
-    }
-  }
-
-  // Build the final string
-  // IMPORTANT: Parenthesize multi-term denominators because mathjs parses
-  // "a / b c" as "(a/b) * c" not "a / (b * c)"
-  let unitStr: string
-  if (numerator.length === 0 && denominator.length === 0) {
-    unitStr = '' // dimensionless
-  } else if (denominator.length === 0) {
-    unitStr = numerator.join(' ')
-  } else if (numerator.length === 0) {
-    // Pure reciprocal: use power notation (`day^-1`), not `1 / day` — mathjs
-    // parses the latter as a value-bearing unit and its toString() leaks the
-    // literal 1 into every display ("5 1 day^-1").
-    unitStr = denominator
-      .map((d) => (d.includes('^') ? d.replace('^', '^-') : `${d}^-1`))
-      .join(' ')
-  } else {
-    // For "num / denom", parenthesize denominator if multiple terms
-    const denomStr = denominator.length > 1
-      ? `(${denominator.join(' ')})`
-      : denominator[0]
-    unitStr = `${numerator.join(' ')} / ${denomStr}`
-  }
-
-  return { unitStr, scaleFactor }
+/**
+ * Apply `fn` across quantities sample by sample, on a common unit. The result
+ * is in that unit, or in `resultUnit` when `fn` changes dimension (a
+ * comparison, an angle).
+ */
+export function mapAligned(
+  quantities: Quantity[],
+  fn: (...xs: number[]) => number,
+  opts: {
+    resultUnit?: string
+    isDifference?: boolean
+    describe?: (a: string, b: string) => string
+  } = {},
+): Quantity {
+  const { columns, unitStr, isDifference } = alignQuantities(quantities, opts.describe)
+  return fromParticles(
+    zipParticles(columns, fn),
+    opts.resultUnit ?? unitStr,
+    opts.isDifference ?? (opts.resultUnit === undefined && isDifference),
+  )
 }
 
 export class Quantity {
   readonly value: Value
   readonly unit: Unit
+  /** `unit` as a string mathjs can re-parse (`''` if dimensionless). */
+  readonly unitString: string
+  /**
+   * Known to be a temperature difference (`80 degC - 20 degC`), so it has no
+   * equivalent reading in degC/degF. A plain `60 K` could be either: false.
+   */
+  readonly isDifference: boolean
 
-  constructor(value: Value, unitString?: string) {
+  constructor(value: Value, unitString?: string, isDifference = false) {
     // An empty particle array would make every statistic (mean, percentile,
     // std) silently return NaN — fail loudly at construction instead.
     if (Array.isArray(value) && value.length === 0) {
       throw new Error('Cannot create a Quantity from an empty particle array')
     }
 
-    // Normalize unit and get scaling factor for SI prefixes
-    const { unit: normalizedUnit, scale } = unitString
-      ? normalizeUnitWithScale(unitString)
-      : { unit: '', scale: 1 }
-
-    // Apply scale to value if needed (for SI prefixes like "milliyear" -> year * 0.001)
-    if (scale !== 1) {
-      if (Array.isArray(value)) {
-        this.value = value.map((v) => v * scale)
-      } else {
-        this.value = value * scale
-      }
-    } else {
-      this.value = value
-    }
-
-    this.unit = normalizedUnit ? unit(normalizedUnit) : unit('')
+    this.value = value
+    this.unit = parseUnit(unitString ?? '')
+    this.unitString = this.unit.toString()
+    this.isDifference = isDifference
   }
 
   /**
@@ -291,280 +253,144 @@ export class Quantity {
    */
 
   add(other: Quantity): Quantity {
-    return this.combine(other, 'add', (a, b) => a + b)
+    // One reading plus one interval (20 degC + 5 K): the offset belongs to the
+    // reading alone. Two readings add as displayed, so averages work.
+    const [reading, interval] = isAffineUnit(this.unit) ? [this, other] : [other, this]
+    if (isAffineUnit(reading.unit) && !isAffineUnit(interval.unit)) {
+      return reading.sumWith('add', interval.toInterval(reading.unitString))
+    }
+    // A difference plus plain kelvin may be a reading, so only two known
+    // differences are sure to sum to one.
+    return this.sumWith('add', other, this.isDifference && other.isDifference)
   }
 
   subtract(other: Quantity): Quantity {
-    return this.combine(other, 'subtract', (a, b) => a - b)
+    // Subtracting temperatures is done in kelvin. The difference between two
+    // readings is an interval (80 degC - 20 degC = 60 K, not the temperature
+    // 60 degC), and `20 degC - 5 K` is 288.15 K however the 5 K is meant.
+    if (
+      (isAffineUnit(this.unit) || isAffineUnit(other.unit)) &&
+      this.unit.equalBase(other.unit)
+    ) {
+      return this.to('K').sumWith('subtract', other.to('K'), isAffineUnit(other.unit))
+    }
+    return this.sumWith('subtract', other, this.isDifference)
   }
 
-  /**
-   * Element-wise combine of this Quantity with another under a binary scalar
-   * operation. Requires the same dimensional base; converts `other` into this
-   * quantity's unit first so `1 m + 50 cm` correctly yields `1.5 m` rather
-   * than `51 m`.
-   */
-  private combine(
-    other: Quantity,
-    opName: string,
-    op: (a: number, b: number) => number,
-  ): Quantity {
-    if (!this.unit.equalBase(other.unit)) {
-      throw new Error(
-        `Cannot ${opName} quantities with incompatible units: ${displayUnit(this.unit)} and ${displayUnit(other.unit)}`,
-      )
-    }
-
-    const unitStr = this.unit.toString()
-    const otherUnitStr = other.unit.toString()
-    // When this side is bare dimensionless but the other carries a
-    // value-bearing unit (dozen, feet/mm), collapse the other via toSI() —
-    // `10 + 1 dozen` is 22, and to('') would silently drop the factor of 12.
-    const aligned =
-      unitStr !== ''
-        ? otherUnitStr !== unitStr
-          ? other.to(unitStr)
-          : other
-        : otherUnitStr !== ''
-          ? other.toSI()
-          : other
-
-    const aParticles = this.toParticles()
-    const bParticles = aligned.toParticles()
-
-    if (aParticles.length === 1 && bParticles.length === 1) {
-      return new Quantity(op(aParticles[0], bParticles[0]), unitStr)
-    }
-
-    const maxLength = Math.max(aParticles.length, bParticles.length)
-    const result: number[] = new Array(maxLength)
-    for (let i = 0; i < maxLength; i++) {
-      const a = aParticles[i % aParticles.length]
-      const b = bParticles[i % bParticles.length]
-      result[i] = op(a, b)
-    }
-    return new Quantity(result, unitStr)
-  }
-
-  /** True if the unit has an affine (offset-bearing) component like degC/degF. */
-  private hasAffineUnit(): boolean {
-    const units = (this.unit as any).units as Array<{ unit: { offset?: number } }> | undefined
-    return !!units?.some((u) => (u.unit.offset ?? 0) !== 0)
-  }
-
-  /**
-   * Products/ratios involving an affine unit are only meaningful on the
-   * absolute scale — (50 degF)/(10 degC) is a ratio of equal absolute
-   * temperatures (283.15 K), i.e. exactly 1, not 5. Only when *both* sides
-   * carry units, though: multiplying by a dimensionless number is how the
-   * language attaches unit suffixes (`(10 to 20) degC` is `... * 1 degC`)
-   * and how users scale a reading, so that stays in display space.
-   */
-  private needsAbsoluteScale(other: Quantity): boolean {
-    return (
-      (this.hasAffineUnit() && other.unit.toString() !== '') ||
-      (other.hasAffineUnit() && this.unit.toString() !== '')
-    )
+  private sumWith(opName: 'add' | 'subtract', other: Quantity, isDifference = false): Quantity {
+    return mapAligned([this, other], opName === 'add' ? (a, b) => a + b : (a, b) => a - b, {
+      isDifference,
+      describe: (a, b) => `Cannot ${opName} quantities with incompatible units: ${a} and ${b}`,
+    })
   }
 
   multiply(other: Quantity): Quantity {
-    // toSI() clears the affine offset (kelvin), so the recursion below takes
-    // the plain path.
-    if (this.needsAbsoluteScale(other)) {
-      return this.toSI().multiply(other.toSI())
-    }
-
-    const aParticles = this.toParticles()
-    const bParticles = other.toParticles()
-
-    // Calculate resulting unit and simplify
-    const resultUnit = this.unit.multiply(other.unit)
-    const { unitStr, scaleFactor } = simplifyUnit(resultUnit)
-
-    // If both are scalars, return scalar
-    if (aParticles.length === 1 && bParticles.length === 1) {
-      return new Quantity(aParticles[0] * bParticles[0] * scaleFactor, unitStr)
-    }
-
-    // Otherwise, element-wise multiplication
-    const maxLength = Math.max(aParticles.length, bParticles.length)
-    const result: number[] = new Array(maxLength)
-
-    for (let i = 0; i < maxLength; i++) {
-      const a = aParticles[i % aParticles.length]
-      const b = bParticles[i % bParticles.length]
-      result[i] = a * b * scaleFactor
-    }
-
-    return new Quantity(result, unitStr)
+    return this.scaleBy(other, (a, b) => a * b, this.unit.multiply(other.unit))
   }
 
   divide(other: Quantity): Quantity {
-    // See needsAbsoluteScale(): affine ratios are taken on the absolute scale.
-    if (this.needsAbsoluteScale(other)) {
-      return this.toSI().divide(other.toSI())
+    return this.scaleBy(other, (a, b) => a / b, this.unit.divide(other.unit) as Unit)
+  }
+
+  private scaleBy(other: Quantity, op: (a: number, b: number) => number, product: Unit): Quantity {
+    const affine = isAffineUnit(this.unit) || isAffineUnit(other.unit)
+    if (affine) {
+      // A bare number scales the reading as displayed: the language attaches
+      // unit suffixes this way (`(10 to 20) degC` is `... * 1 degC`).
+      if (this.unitString === '' || other.unitString === '') {
+        const values = zipParticles([this.toParticles(), other.toParticles()], op)
+        return fromParticles(values, product.toString())
+      }
+      // Otherwise only the absolute scale is meaningful: 50 degF / 10 degC = 1.
+      const kelvin = (q: Quantity) => (isAffineUnit(q.unit) ? q.to('K') : q)
+      const [a, b] = [kelvin(this), kelvin(other)]
+      return op(1, 2) === 2 ? a.multiply(b) : a.divide(b)
     }
 
-    const aParticles = this.toParticles()
-    const bParticles = other.toParticles()
-
-    // Calculate resulting unit and simplify (e.g., m*s/m -> s)
-    const resultUnit = this.unit.divide(other.unit)
-    const { unitStr, scaleFactor } = simplifyUnit(resultUnit as Unit)
-
-    // If both are scalars, return scalar
-    if (aParticles.length === 1 && bParticles.length === 1) {
-      return new Quantity(aParticles[0] / bParticles[0] * scaleFactor, unitStr)
+    let unitStr = simplifyUnit(product)
+    let isDifference =
+      (this.isDifference || other.isDifference) && isPerTemperature(product)
+    // `J / (J/degC)` leaves an interval, which a bare degC would turn into a reading.
+    if (unitStr !== '' && isAffineUnit(parseUnit(unitStr))) {
+      unitStr = 'K'
+      isDifference = true
     }
-
-    // Otherwise, element-wise division
-    const maxLength = Math.max(aParticles.length, bParticles.length)
-    const result: number[] = new Array(maxLength)
-
-    for (let i = 0; i < maxLength; i++) {
-      const a = aParticles[i % aParticles.length]
-      const b = bParticles[i % bParticles.length]
-      result[i] = a / b * scaleFactor
-    }
-
-    return new Quantity(result, unitStr)
+    const factor = scaleRatio(
+      op(unitScale(this.unit).scale, unitScale(other.unit).scale),
+      unitScale(parseUnit(unitStr)).scale,
+    )
+    return fromParticles(
+      zipParticles([this.toParticles(), other.toParticles()], (a, b) => op(a, b) * factor),
+      unitStr,
+      isDifference,
+    )
   }
 
   pow(exponent: number): Quantity {
-    const aParticles = this.toParticles()
+    return this.powWith(exponent, (x) => Math.pow(x, exponent))
+  }
 
-    // Calculate resulting unit
+  /**
+   * Raise the unit to `exponent` and the values through `fn`, which must be
+   * that same power (`Math.sqrt` is more accurate than `x ** 0.5`).
+   */
+  powWith(exponent: number, fn: (x: number) => number): Quantity {
+    // Powers, like ratios, only make sense on the absolute temperature scale.
+    if (isAffineUnit(this.unit) && exponent !== 1) return this.to('K').powWith(exponent, fn)
     // @ts-ignore - mathjs types are incorrect, pow() accepts number
-    const resultUnit = this.unit.pow(exponent)
-
-    // If scalar, return scalar
-    if (aParticles.length === 1) {
-      return new Quantity(Math.pow(aParticles[0], exponent), resultUnit.toString())
-    }
-
-    // Otherwise, element-wise power
-    const result: number[] = aParticles.map((x) => Math.pow(x, exponent))
-
-    return new Quantity(result, resultUnit.toString())
+    const unitStr = this.unit.pow(exponent).toString()
+    return fromParticles(this.toParticles().map(fn), unitStr, this.isDifference && exponent === 1)
   }
 
   /**
    * Unit conversion
    */
   to(targetUnit: string): Quantity {
-    // Normalize aliases (e.g. `ly` → `lightyear`, `kcal` → `kilocalorie`) so mathjs
-    // can resolve the target. Construction already normalizes via Quantity's ctor,
-    // so `this.unit.toString()` is already a mathjs-valid string.
-    const normalizedTarget = normalizeUnit(targetUnit)
-    const targetUnitObj = unit(normalizedTarget)
-
-    // Check if conversion is possible
-    if (!this.unit.equalBase(targetUnitObj)) {
+    if (targetUnit === this.unitString) return this
+    const target = parseUnit(targetUnit)
+    if (!this.unit.equalBase(target)) {
       throw new Error(`Cannot convert ${displayUnit(this.unit)} to ${displayUnit(targetUnit)}: incompatible dimensions`)
     }
-
-    const aParticles = this.toParticles()
-    const sourceUnitStr = this.unit.toString()
-
-    // Opt-out of dimensionless simplification: if the source is dimensionless
-    // (e.g. `1 feet / 1 mm` simplified to `304.8`), let the user re-express it
-    // in any equivalent compound unit (`feet/mm`, `feet^3/mm^3`, …). mathjs's
-    // `.to()` refuses to parse "" as a source, so we compute the target's
-    // scale ourselves via simplifyUnit (which returns 304.8 for "feet/mm").
-    if (sourceUnitStr === '') {
-      const { scaleFactor: targetScale } = simplifyUnit(targetUnitObj)
-      if (aParticles.length === 1) {
-        return new Quantity(aParticles[0] / targetScale, normalizedTarget)
-      }
-      const result = aParticles.map((x) => x / targetScale)
-      return new Quantity(result, normalizedTarget)
+    if (this.isDifference && isAffineUnit(target)) {
+      const name = displayUnit(target)
+      throw new Error(
+        `Cannot convert a temperature difference to ${name}, which is a reading. ` +
+          'Leave it in K; to lower a reading by 5 degrees, write `20 degC - 5 K`',
+      )
     }
-
-    // Fit conversion as an affine map y = scale*x + offset by sampling two points.
-    // This handles affine units (degC↔degF, degC↔K) as well as linear ones (cm→m, offset=0).
-    const offset = unit(0, sourceUnitStr).toNumber(normalizedTarget)
-    const scale = unit(1, sourceUnitStr).toNumber(normalizedTarget) - offset
-
-    if (aParticles.length === 1) {
-      return new Quantity(scale * aParticles[0] + offset, normalizedTarget)
-    }
-
-    const result = aParticles.map((x) => scale * x + offset)
-    return new Quantity(result, normalizedTarget)
+    const from = unitScale(this.unit)
+    const into = unitScale(target)
+    const scale = scaleRatio(from.scale, into.scale)
+    const shift = (from.offset - into.offset) / into.scale
+    return fromParticles(this.toParticles().map((x) => x * scale + shift), target.toString(), this.isDifference)
   }
 
   /**
-   * Convert to SI base units
-   * Returns a new Quantity with value expressed in SI base units
+   * Convert as a *difference* rather than an absolute value: offsets cancel,
+   * so an interval of 5 degC is 9 degF, not 41 degF. Same as `to()` for every
+   * unit without an offset.
+   */
+  toInterval(targetUnit: string): Quantity {
+    const target = parseUnit(targetUnit)
+    if (!isAffineUnit(target) && !isAffineUnit(this.unit)) return this.to(targetUnit)
+    const plain = new Quantity(this.value, this.unitString)
+    const zero = new Quantity(0, this.unitString).to(targetUnit).value as number
+    return fromParticles(plain.to(targetUnit).toParticles().map((x) => x - zero), targetUnit)
+  }
+
+  /**
+   * Convert to SI base units. Units with no SI form (`beat, USD, FLOP) are
+   * kept: `600 beat km / hr` becomes `... beat m / s`.
    */
   toSI(): Quantity {
-    const unitStr = this.unit.toString()
-
-    // If dimensionless, just return a copy (no conversion needed)
-    if (!unitStr || unitStr === '') {
-      return new Quantity(this.value)
-    }
-
-    // Custom label units (`beat) have no SI representation — mathjs throws.
-    // Convert the standard entries and carry the custom ones through.
-    const entries = (this.unit as any).units as Array<{
-      unit: { name: string }
-      prefix: { name: string }
-      power: number
-    }>
-    if (entries?.some((u) => isLabelUnit(u.unit.name))) {
-      return this.toSIKeepingLabelUnits(entries)
-    }
-
-    // Get the SI representation of the unit, then delegate to `to()` so affine
-    // units (degC, degF) get the same offset-aware treatment as explicit
-    // conversions — a pure scale factor here would turn 10 degC into 2741.5 K.
-    const siUnit = unit(1, unitStr).toSI()
-    const siUnitString = siUnit.toString().replace(/^[\d.e+-]+\s*/, '') // Remove numeric prefix
-
-    // A compound that cancels to dimensionless (e.g. feet/mm) has no SI unit
-    // string for `to()` to target — absorb the scale factor directly.
-    if (siUnitString === '') {
-      const factor = siUnit.toNumber()
-      const aParticles = this.toParticles()
-      if (aParticles.length === 1) {
-        return new Quantity(aParticles[0] * factor)
-      }
-      return new Quantity(aParticles.map((x) => x * factor))
-    }
-
-    return this.to(siUnitString)
-  }
-
-  /**
-   * `as SI` for quantities carrying custom label units: express every
-   * standard entry in SI base units and keep the label entries verbatim,
-   * so `600 beat km / hr` becomes `... beat m / s` instead of erroring.
-   * Label units are never affine, and the standard remainder is converted
-   * as a pure scale, which is exact for non-affine compounds.
-   */
-  private toSIKeepingLabelUnits(
-    entries: Array<{ unit: { name: string }; prefix: { name: string }; power: number }>
-  ): Quantity {
-    const custom: string[] = []
+    const labels: string[] = []
     const standard: string[] = []
-    for (const u of entries) {
-      const name = u.prefix.name + u.unit.name
-      const part = u.power === 1 ? name : `${name}^${u.power}`
-      ;(isLabelUnit(u.unit.name) ? custom : standard).push(part)
+    for (const { unit: base, prefix, power } of unitParts(this.unit)) {
+      const part = `${prefix.name}${base.name}^${power}`
+      ;(hasSIForm(base.name) ? standard : labels).push(part)
     }
-
-    if (standard.length === 0) {
-      return new Quantity(this.value, custom.join(' '))
-    }
-
-    const si = unit(1, standard.join(' ')).toSI()
-    const siStr = si.toString().replace(/^[\d.e+-]+\s*/, '')
-    const factor = si.toNumber()
-    const combined = [siStr, ...custom].filter(Boolean).join(' ')
-    const particles = this.toParticles()
-    const scaled = particles.length === 1 ? particles[0] * factor : particles.map((x) => x * factor)
-    return new Quantity(scaled, combined)
+    const si = standard.length === 0 ? '' : unit(standard.join(' ')).toSI().toString()
+    return this.to([si, ...labels].filter(Boolean).join(' '))
   }
 
   /**

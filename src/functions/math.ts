@@ -4,11 +4,11 @@
  * All functions work element-wise on distributions, preserving sample alignment.
  */
 
-import { Quantity } from '../core/Quantity.js'
+import { Quantity, alignQuantities, mapAligned } from '../core/Quantity.js'
 
 /** Wrap a particle array as a Quantity, collapsing a single particle to a scalar. */
-function wrap(values: number[], unitStr?: string): Quantity {
-  return new Quantity(values.length === 1 ? values[0] : values, unitStr)
+function wrap(values: number[], unitStr?: string, isDifference = false): Quantity {
+  return new Quantity(values.length === 1 ? values[0] : values, unitStr, isDifference)
 }
 
 /** Apply a unary numeric function element-wise, optionally transforming the unit. */
@@ -18,38 +18,8 @@ function applyUnary(
   unitTransform?: (u: string) => string,
 ): Quantity {
   const unitStr = q.unit.toString()
-  return wrap(q.toParticles().map(fn), unitTransform ? unitTransform(unitStr) : unitStr)
-}
-
-/**
- * Apply a binary numeric function element-wise to two Quantities.
- *
- * When `alignUnit` is given, `b` is converted into it first so the operation
- * compares like-for-like numeric values (meters vs meters). The result carries
- * `resultUnit`, defaulting to `alignUnit`; when both are omitted the result is
- * dimensionless — right for ratios and log-scale ops.
- */
-function applyBinary(
-  a: Quantity,
-  b: Quantity,
-  fn: (x: number, y: number) => number,
-  alignUnit?: string,
-  resultUnit: string | undefined = alignUnit,
-): Quantity {
-  const aParticles = a.toParticles()
-  let bAligned = b
-  if (alignUnit !== undefined && b.unit.toString() !== alignUnit) {
-    // Aligning to bare dimensionless must go through toSI(): value-bearing
-    // units like dozen or feet/mm carry a factor that to('') silently drops.
-    bAligned = alignUnit === '' ? b.toSI() : b.to(alignUnit)
-  }
-  const bParticles = bAligned.toParticles()
-  const len = Math.max(aParticles.length, bParticles.length)
-  const result = new Array<number>(len)
-  for (let i = 0; i < len; i++) {
-    result[i] = fn(aParticles[i % aParticles.length], bParticles[i % bParticles.length])
-  }
-  return wrap(result, resultUnit)
+  const values = q.toParticles().map(fn)
+  return unitTransform ? wrap(values, unitTransform(unitStr)) : wrap(values, unitStr, q.isDifference)
 }
 
 /** Throw unless `q` is dimensionless (or, when `allowRadians`, an angle in radians). */
@@ -65,21 +35,26 @@ function requireDimensionless(q: Quantity, fnName: string, allowRadians = false)
 
 export const abs = (q: Quantity) => applyUnary(q, Math.abs)
 export const sign = (q: Quantity) => applyUnary(q, Math.sign, () => '')
-export const floor = (q: Quantity) => applyUnary(q, Math.floor)
-export const ceil = (q: Quantity) => applyUnary(q, Math.ceil)
+
+/**
+ * Snap values within float noise of an integer onto it, so `ceil(0.3/0.1)`
+ * (2.9999999999999996) and `ceil(0.1*3/0.1)` (3.0000000000000004) are both 3.
+ */
+function snapped(fn: (x: number) => number): (x: number) => number {
+  return (x) => {
+    const nearest = Math.round(x)
+    return Math.abs(x - nearest) <= 1e-12 * Math.abs(x) ? nearest : fn(x)
+  }
+}
+export const floor = (q: Quantity) => applyUnary(q, snapped(Math.floor))
+export const ceil = (q: Quantity) => applyUnary(q, snapped(Math.ceil))
 export const round = (q: Quantity) => applyUnary(q, Math.round)
-export const trunc = (q: Quantity) => applyUnary(q, Math.trunc)
+export const trunc = (q: Quantity) => applyUnary(q, snapped(Math.trunc))
 
 // ── Powers & roots ───────────────────────────────────────────────────────────
 
-/** Map values through `fn` and raise the unit to `exponent` (used by sqrt/cbrt). */
-function applyRoot(q: Quantity, exponent: number, fn: (x: number) => number): Quantity {
-  // @ts-ignore - mathjs types are wrong; Unit.pow() accepts a plain number
-  const resultUnit = q.unit.pow(exponent).toString()
-  return wrap(q.toParticles().map(fn), resultUnit)
-}
-export const sqrt = (q: Quantity) => applyRoot(q, 0.5, Math.sqrt)
-export const cbrt = (q: Quantity) => applyRoot(q, 1 / 3, Math.cbrt)
+export const sqrt = (q: Quantity) => q.powWith(0.5, Math.sqrt)
+export const cbrt = (q: Quantity) => q.powWith(1 / 3, Math.cbrt)
 
 // ── Exponential & logarithmic (dimensionless in, dimensionless out) ──────────
 
@@ -124,12 +99,10 @@ export const acos = inverseTrigFn('acos()', Math.acos)
 export const atan = inverseTrigFn('atan()', Math.atan)
 
 export function atan2(y: Quantity, x: Quantity): Quantity {
-  // y and x must share a dimensional base; x is converted into y's unit so the
-  // implicit ratio is like-for-like. Result is an angle in radians.
-  if (!y.unit.equalBase(x.unit)) {
-    throw new Error(`atan2() requires arguments with same units, got ${y.unit} and ${x.unit}`)
-  }
-  return applyBinary(y, x, Math.atan2, y.unit.toString(), 'rad')
+  return mapAligned([y, x], Math.atan2, {
+    resultUnit: 'rad',
+    describe: (a, b) => `atan2() requires arguments with same units, got ${a} and ${b}`,
+  })
 }
 
 // ── Hyperbolic (dimensionless in, dimensionless out) ─────────────────────────
@@ -150,21 +123,19 @@ export function pow(base: Quantity, exponent: Quantity): Quantity {
   // Distribution exponent (unusual): the result's unit would differ per sample,
   // so this only makes sense for a dimensionless base.
   requireDimensionless(base, 'pow() base with a distribution exponent')
-  return applyBinary(base, exponent, Math.pow)
+  return mapAligned([base, exponent], Math.pow)
 }
 
-/** min/max/hypot all require a common dimensional base and report in `a`'s unit. */
+/** min/max/hypot all require a common dimensional base. */
 function binaryReducer(
   fnName: string,
   fn: (x: number, y: number) => number,
   unitWord: string,
 ): (a: Quantity, b: Quantity) => Quantity {
-  return (a: Quantity, b: Quantity) => {
-    if (!a.unit.equalBase(b.unit)) {
-      throw new Error(`${fnName} requires arguments with ${unitWord} units, got ${a.unit} and ${b.unit}`)
-    }
-    return applyBinary(a, b, fn, a.unit.toString())
-  }
+  return (a: Quantity, b: Quantity) =>
+    mapAligned([a, b], fn, {
+      describe: (x, y) => `${fnName} requires arguments with ${unitWord} units, got ${x} and ${y}`,
+    })
 }
 export const min = binaryReducer('min()', Math.min, 'compatible')
 export const max = binaryReducer('max()', Math.max, 'compatible')
@@ -174,18 +145,21 @@ export const hypot = binaryReducer('hypot()', Math.hypot, 'same')
 
 /** Get a specific quantile from a distribution: `quantile(dist, 0.95)` → P95. */
 export function quantile(q: Quantity, p: Quantity): Quantity {
-  const pVal = p.isScalar() ? (p.value as number) : p.mean()
+  if (!p.unit.equalBase(new Quantity(1).unit)) {
+    throw new Error(`quantile() probability must be a plain number, got ${p.unit}`)
+  }
+  const pVal = p.to('').mean() // to(''): `95 percent` is 0.95
   if (pVal < 0 || pVal > 1) {
     throw new Error(`quantile() probability must be between 0 and 1, got ${pVal}`)
   }
-  return new Quantity(q.percentile(pVal), q.unit.toString())
+  return new Quantity(q.percentile(pVal), q.unit.toString(), q.isDifference)
 }
 /** Alias for {@link quantile}; the probability argument is in 0..1. */
 export const percentile = quantile
 
 /** Build a `(dist) => Quantity` returning a fixed percentile. */
 const atPercentile = (p: number) => (q: Quantity) =>
-  new Quantity(q.percentile(p), q.unit.toString())
+  new Quantity(q.percentile(p), q.unit.toString(), q.isDifference)
 export const p5 = atPercentile(0.05)
 export const p10 = atPercentile(0.10)
 export const p25 = atPercentile(0.25)
@@ -196,8 +170,8 @@ export const p90 = atPercentile(0.90)
 export const p95 = atPercentile(0.95)
 export const p99 = atPercentile(0.99)
 
-export const mean = (q: Quantity) => new Quantity(q.mean(), q.unit.toString())
-export const std = (q: Quantity) => new Quantity(q.std(), q.unit.toString())
+export const mean = (q: Quantity) => new Quantity(q.mean(), q.unit.toString(), q.isDifference)
+export const std = (q: Quantity) => new Quantity(q.std(), q.unit.toString(), q.isDifference)
 
 // ── CRPS family ──────────────────────────────────────────────────────────────
 
@@ -216,12 +190,13 @@ function crpsCore(
   observation: Quantity,
   label: string,
   transform?: (x: number) => number,
-): { reliability: number[]; resolution: number } {
-  if (!dist.unit.equalBase(observation.unit)) {
-    throw new Error(
-      `${label} requires arguments with compatible units, got ${dist.unit} and ${observation.unit}`,
-    )
-  }
+): { reliability: number[]; resolution: number; unitStr: string; isDifference: boolean } {
+  // Differences are taken in the aligned unit, which the results carry.
+  const { columns, unitStr, isDifference } = alignQuantities(
+    [dist, observation],
+    (a, b) => `${label} requires arguments with compatible units, got ${a} and ${b}`,
+  )
+  const [dParticles, obsParticles] = columns
 
   const requirePositive = (xs: number[], where: string) => {
     if (!transform) return
@@ -231,7 +206,6 @@ function crpsCore(
   }
   const t = transform ?? ((x: number) => x)
 
-  const dParticles = dist.toParticles()
   requirePositive(dParticles, 'forecast distribution')
   const sorted = dParticles.map(t).sort((a, b) => a - b)
   const n = sorted.length
@@ -240,17 +214,6 @@ function crpsCore(
   for (let i = 0; i < n; i++) pairwiseSum += (2 * i - n + 1) * sorted[i]
   const resolution = pairwiseSum / (n * n) // = ½·(2/n²)·Σ … = Σ … / n²
 
-  // Compare in dist's unit: convert the observation so differences are
-  // like-for-like. When dist is bare dimensionless, toSI() (not to('')) so a
-  // value-bearing observation unit like dozen keeps its factor.
-  const distUnit = dist.unit.toString()
-  const obsAligned =
-    observation.unit.toString() === distUnit
-      ? observation
-      : distUnit === ''
-        ? observation.toSI()
-        : observation.to(distUnit)
-  const obsParticles = obsAligned.toParticles()
   requirePositive(obsParticles, 'observation')
   const reliability = obsParticles.map((y) => {
     const ty = t(y)
@@ -259,27 +222,26 @@ function crpsCore(
     return absSum / n
   })
 
-  return { reliability, resolution }
+  return { reliability, resolution, unitStr, isDifference: isDifference && !transform }
 }
 
 /** Build the `crps` / `*_reliability` / `*_resolution` trio for one transform. */
 function crpsFamily(label: string, opts: { transform?: (x: number) => number; resultUnit?: string }) {
-  const unitOf = (dist: Quantity) => opts.resultUnit ?? dist.unit.toString()
   return {
     /** CRPS score — lower is better; 0 iff the forecast is a point mass at `obs`. */
     score: (dist: Quantity, obs: Quantity) => {
-      const { reliability, resolution } = crpsCore(dist, obs, label, opts.transform)
-      return wrap(reliability.map((r) => r - resolution), unitOf(dist))
+      const { reliability, resolution, unitStr, isDifference } = crpsCore(dist, obs, label, opts.transform)
+      return wrap(reliability.map((r) => r - resolution), opts.resultUnit ?? unitStr, isDifference)
     },
     /** Reliability term E|X − y|: how far the forecast centre sits from the truth. */
     reliability: (dist: Quantity, obs: Quantity) => {
-      const { reliability } = crpsCore(dist, obs, label, opts.transform)
-      return wrap(reliability, unitOf(dist))
+      const { reliability, unitStr, isDifference } = crpsCore(dist, obs, label, opts.transform)
+      return wrap(reliability, opts.resultUnit ?? unitStr, isDifference)
     },
     /** Resolution term ½·E|X − X′|: the forecast's spread (rewards sharpness). */
     resolution: (dist: Quantity, obs: Quantity) => {
-      const { resolution } = crpsCore(dist, obs, label, opts.transform)
-      return new Quantity(resolution, unitOf(dist))
+      const { resolution, unitStr, isDifference } = crpsCore(dist, obs, label, opts.transform)
+      return new Quantity(resolution, opts.resultUnit ?? unitStr, isDifference)
     },
   }
 }
@@ -303,22 +265,7 @@ export const dbcrps_resolution = _dbcrps.resolution
 // ── Clamp ────────────────────────────────────────────────────────────────────
 
 export function clamp(value: Quantity, minVal: Quantity, maxVal: Quantity): Quantity {
-  if (!value.unit.equalBase(minVal.unit) || !value.unit.equalBase(maxVal.unit)) {
-    throw new Error('clamp() requires all arguments with compatible units')
-  }
-  const unitStr = value.unit.toString()
-  const align = (q: Quantity) => {
-    if (q.unit.toString() === unitStr) return q
-    // toSI() rather than to('') so value-bearing units (dozen) keep their factor
-    return unitStr === '' ? q.toSI() : q.to(unitStr)
-  }
-  const v = value.toParticles()
-  const lo = align(minVal).toParticles()
-  const hi = align(maxVal).toParticles()
-  const len = Math.max(v.length, lo.length, hi.length)
-  const result = new Array<number>(len)
-  for (let i = 0; i < len; i++) {
-    result[i] = Math.max(lo[i % lo.length], Math.min(hi[i % hi.length], v[i % v.length]))
-  }
-  return wrap(result, unitStr)
+  return mapAligned([value, minVal, maxVal], (v, lo, hi) => Math.max(lo, Math.min(hi, v)), {
+    describe: () => 'clamp() requires all arguments with compatible units',
+  })
 }
