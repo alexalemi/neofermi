@@ -153,7 +153,7 @@ else that isn't a known name is an error, never a guess: `exam` is not exa-meter
 4184 J/kg/degC            # per degree of difference
 (10 degC + 20 degC) / 2   # 15 degC
 (80 degC - 20 degC) as degC   # error: a difference is not a reading
-20 degC - 5 K             # 15 degC: how to write "5 degrees cooler"
+(20 degC - 5 K) as degC    # 15 degC: how to write "5 degrees cooler"
 ```
 
 Multiplying a reading by a unit uses the absolute scale, so write a temperature
