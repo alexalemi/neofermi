@@ -139,6 +139,17 @@ describe('temperature readings and intervals', () => {
     expect(() => parse('max(20 degC, 80 degC - 20 degC)')).toThrow(/temperature difference/)
     expect(num('(80 degC - 20 degC) > 50 K')).toBe(1)
   })
+  it.each(['20 degC +- 2 degC', '68 degF +- 3.6 degF', '293.15 K +- 2 K', '293150 mK +- 2000 mK'])(
+    'std and crps of %s are differences',
+    (code) => {
+      expect(num(`std(${code})`, 'K')).toBeCloseTo(2, 0)
+      expect(num(`crps(${code}, 30 degC)`, 'K')).toBeCloseTo(8.9, 0)
+      expect(num(`crps_reliability(${code}, 30 degC)`, 'K')).toBeCloseTo(10, 0)
+      expect(num(`crps_resolution(${code}, 30 degC)`, 'K')).toBeCloseTo(1.13, 0)
+      expect(() => parse(`std(${code}) as degC`)).toThrow(/temperature difference/)
+      expect(() => parse(`crps(${code}, 30 degC) as degC`)).toThrow(/temperature difference/)
+    },
+  )
   it('a reading plus or minus an interval', () => {
     expect(num('20 degC + 5 K', 'degC')).toBeCloseTo(25)
     expect(num('5 K + 20 degC', 'degC')).toBeCloseTo(25)

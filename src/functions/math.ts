@@ -5,10 +5,22 @@
  */
 
 import { Quantity, alignQuantities, mapAligned } from '../core/Quantity.js'
+import { isAffineUnit, parseUnit } from '../core/unitUtils.js'
 
 /** Wrap a particle array as a Quantity, collapsing a single particle to a scalar. */
 function wrap(values: number[], unitStr?: string, isDifference = false): Quantity {
   return new Quantity(values.length === 1 ? values[0] : values, unitStr, isDifference)
+}
+
+/**
+ * Wrap a spread or error measured in `unitStr` (a std, a CRPS). For
+ * temperatures that is a difference, so a spread of 2 degC is 2 K, not 275 K.
+ */
+function wrapSpread(values: number[], unitStr: string): Quantity {
+  const spread = wrap(values, unitStr)
+  if (!spread.unit.equalBase(parseUnit('K'))) return spread
+  const q = isAffineUnit(spread.unit) ? spread.toInterval('K') : spread
+  return new Quantity(q.value, q.unitString, true)
 }
 
 /** Apply a unary numeric function element-wise, optionally transforming the unit. */
@@ -171,7 +183,7 @@ export const p95 = atPercentile(0.95)
 export const p99 = atPercentile(0.99)
 
 export const mean = (q: Quantity) => new Quantity(q.mean(), q.unit.toString(), q.isDifference)
-export const std = (q: Quantity) => new Quantity(q.std(), q.unit.toString(), q.isDifference)
+export const std = (q: Quantity) => wrapSpread([q.std()], q.unit.toString())
 
 // ── CRPS family ──────────────────────────────────────────────────────────────
 
@@ -190,9 +202,9 @@ function crpsCore(
   observation: Quantity,
   label: string,
   transform?: (x: number) => number,
-): { reliability: number[]; resolution: number; unitStr: string; isDifference: boolean } {
+): { reliability: number[]; resolution: number; unitStr: string } {
   // Differences are taken in the aligned unit, which the results carry.
-  const { columns, unitStr, isDifference } = alignQuantities(
+  const { columns, unitStr } = alignQuantities(
     [dist, observation],
     (a, b) => `${label} requires arguments with compatible units, got ${a} and ${b}`,
   )
@@ -222,7 +234,7 @@ function crpsCore(
     return absSum / n
   })
 
-  return { reliability, resolution, unitStr, isDifference: isDifference && !transform }
+  return { reliability, resolution, unitStr }
 }
 
 /** Build the `crps` / `*_reliability` / `*_resolution` trio for one transform. */
@@ -230,18 +242,18 @@ function crpsFamily(label: string, opts: { transform?: (x: number) => number; re
   return {
     /** CRPS score — lower is better; 0 iff the forecast is a point mass at `obs`. */
     score: (dist: Quantity, obs: Quantity) => {
-      const { reliability, resolution, unitStr, isDifference } = crpsCore(dist, obs, label, opts.transform)
-      return wrap(reliability.map((r) => r - resolution), opts.resultUnit ?? unitStr, isDifference)
+      const { reliability, resolution, unitStr } = crpsCore(dist, obs, label, opts.transform)
+      return wrapSpread(reliability.map((r) => r - resolution), opts.resultUnit ?? unitStr)
     },
     /** Reliability term E|X − y|: how far the forecast centre sits from the truth. */
     reliability: (dist: Quantity, obs: Quantity) => {
-      const { reliability, unitStr, isDifference } = crpsCore(dist, obs, label, opts.transform)
-      return wrap(reliability, opts.resultUnit ?? unitStr, isDifference)
+      const { reliability, unitStr } = crpsCore(dist, obs, label, opts.transform)
+      return wrapSpread(reliability, opts.resultUnit ?? unitStr)
     },
     /** Resolution term ½·E|X − X′|: the forecast's spread (rewards sharpness). */
     resolution: (dist: Quantity, obs: Quantity) => {
-      const { resolution, unitStr, isDifference } = crpsCore(dist, obs, label, opts.transform)
-      return new Quantity(resolution, opts.resultUnit ?? unitStr, isDifference)
+      const { resolution, unitStr } = crpsCore(dist, obs, label, opts.transform)
+      return wrapSpread([resolution], opts.resultUnit ?? unitStr)
     },
   }
 }
